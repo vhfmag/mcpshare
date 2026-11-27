@@ -148,6 +148,19 @@ all other keys in the target files are preserved.
 
 ### Sync semantics
 
+Canonical server entries may contain an `x-mcpshare` object mapping target
+names to client-specific field overrides. Overrides replace a whole field;
+`null` removes a shared field. The metadata is not written to target files.
+For example:
+
+```json
+{"url":"https://example.com/mcp","x-mcpshare":{"codex":{"bearer_token_env_var":"MCP_TOKEN"},"claude":{"headers":{"Authorization":"Bearer ${MCP_TOKEN}"}}}}
+```
+
+Codex tool maps retain individual settings; legacy canonical tool lists remain
+supported. Keep credentials out of the canonical file and use environment
+references. Configure the variables in each client's startup environment.
+
 Every target file is updated **atomically in place** (temp-file + fsync +
 rename, writing through symlinks and preserving file permissions). Only the
 MCP servers section is replaced, so removed servers cannot linger while

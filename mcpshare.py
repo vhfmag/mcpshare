@@ -259,7 +259,7 @@ def _legacy_disabled_path() -> Path:
 
 def disabled_file_path(source_dir: str) -> Path:
     """Return the path to the disabled-servers file colocated with the master."""
-    return Path(source_dir) / DISABLED_FILENAME
+    return Path(source_dir).expanduser() / DISABLED_FILENAME
 
 
 def _migrate_legacy_disabled(new_path: Path) -> None:
@@ -372,7 +372,7 @@ def load_master(source_dir: str) -> dict[str, Any]:
     Raises:
         ConfigParseError: If the master file contains invalid JSON.
     """
-    data = _load_json_object(Path(source_dir) / MASTER_FILENAME)
+    data = _load_json_object(Path(source_dir).expanduser() / MASTER_FILENAME)
     if "mcpServers" not in data:
         data["mcpServers"] = {}
     # Normalize any multi-word command strings so the executable is separated
@@ -392,7 +392,7 @@ def save_master(source_dir: str, master: dict[str, Any]) -> None:
     ``mcp.disabled.yaml`` (see :func:`load_disabled`); the master never
     carries a per-entry ``disabled`` flag.
     """
-    _atomic_write_json(Path(source_dir) / MASTER_FILENAME, master)
+    _atomic_write_json(Path(source_dir).expanduser() / MASTER_FILENAME, master)
 
 
 def read_vscode(path: Path) -> dict[str, Any]:
@@ -485,8 +485,8 @@ def read_codex(path: Path) -> dict[str, Any]:
     Codex uses TOML with ``[mcp_servers.<name>]`` sections.  Any
     ``enabled`` field is dropped — disable state is tracked exclusively in
     ``mcp.disabled.yaml`` and not propagated through readers.  Codex
-    ``tools`` maps are converted back to lists and ``http_headers`` back to
-    ``headers`` for the canonical format.
+    ``tools`` maps retain their settings, and ``http_headers`` are converted
+    back to ``headers`` for the canonical format.
 
     Raises:
         ConfigParseError: If the file contains invalid TOML.
@@ -502,9 +502,6 @@ def read_codex(path: Path) -> dict[str, Any]:
         cfg.pop("enabled", None)
         if "http_headers" in cfg:
             cfg["headers"] = cfg.pop("http_headers")
-        tools = cfg.get("tools")
-        if isinstance(tools, dict):
-            cfg["tools"] = list(tools.keys())
     return servers
 
 
@@ -1008,7 +1005,7 @@ def resolve_target_path(tool: str, target_dir: str) -> Path:
         if claude_dir.resolve() == (Path.home() / ".claude").resolve():
             return Path.home() / TARGET_FILENAMES[tool]
         return claude_dir / TARGET_FILENAMES[tool]
-    return Path(target_dir) / TARGET_FILENAMES[tool]
+    return Path(target_dir).expanduser() / TARGET_FILENAMES[tool]
 
 
 def _cleanup_legacy_claude(target_dir: str) -> None:
@@ -1045,7 +1042,7 @@ def _cleanup_legacy_claude(target_dir: str) -> None:
 # key that the source's format cannot store is not treated as a conflict and
 # is preserved from the side that has it.
 _UNSUPPORTED_CANONICAL_KEYS: dict[str, frozenset[str]] = {
-    "claude": frozenset({"tools"}),
+    "claude": frozenset({"tools", "default_tools_approval_mode", "env_vars", "bearer_token_env_var"}),
     "antigravity": frozenset({"tools"}),
     "opencode": frozenset({"tools", "cwd"}),
 }
@@ -1053,7 +1050,25 @@ _UNSUPPORTED_CANONICAL_KEYS: dict[str, frozenset[str]] = {
 
 def _configs_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Compare two server configs for equality after ``${env:VAR}`` expansion."""
-    return _resolve_vscode_vars(a) == _resolve_vscode_vars(b)
+
+    def normalize(cfg: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in cfg.items() if not (k in {"env", "args"} and v in ({}, []))}
+
+    return _resolve_vscode_vars(normalize(a)) == _resolve_vscode_vars(normalize(b))
+
+
+def _target_config(cfg: dict[str, Any], tool: str) -> dict[str, Any]:
+    """Project canonical settings and client-specific overrides into one target."""
+    metadata = cfg.get("x-mcpshare", {})
+    if not isinstance(metadata, dict) or not isinstance(metadata.get(tool, {}), dict):
+        raise ConfigParseError("x-mcpshare and its target overrides must be objects")
+    result = {k: v for k, v in cfg.items() if k != "x-mcpshare" and k not in _UNSUPPORTED_CANONICAL_KEYS.get(tool, ())}
+    for key, value in metadata.get(tool, {}).items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = value
+    return result
 
 
 def _merge_equivalent_configs(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
@@ -1155,6 +1170,26 @@ def collect(config: dict[str, Any], *, interactive: bool = True) -> dict[str, An
                 unrepresentable[name] = unrep_new
                 continue
             cur_cfg = servers[name]
+            if "x-mcpshare" in cur_cfg:
+                projected = _target_config(cur_cfg, tool)
+                if _configs_equal(projected, new_cfg):
+                    continue
+                current_source = sources.get(name, "master")
+                if can_prompt:
+                    use_new = _prompt_conflict(name, current_source, projected, tool, new_cfg)
+                else:
+                    logger.warning(
+                        "Conflict for '%s' in %s: retaining canonical override (non-interactive)", name, tool
+                    )
+                    use_new = False
+                if use_new:
+                    base = {k: v for k, v in cur_cfg.items() if k != "x-mcpshare"}
+                    baseline = _target_config(base, tool)
+                    overrides = {
+                        k: new_cfg.get(k) for k in baseline.keys() | new_cfg.keys() if baseline.get(k) != new_cfg.get(k)
+                    }
+                    cur_cfg["x-mcpshare"][tool] = overrides
+                continue
             unrep_cur = unrepresentable[name]
             cur_proj = {k: v for k, v in cur_cfg.items() if k in new_cfg or k not in unrep_new}
             new_proj = {k: v for k, v in new_cfg.items() if k in cur_cfg or k not in unrep_cur}
@@ -1235,7 +1270,8 @@ def distribute(config: dict[str, Any], master: dict[str, Any]) -> list[str]:
 
         target_path = resolve_target_path(tool, tcfg["path"])
         # VSCode handles ${env:VAR} natively; resolve for all other targets.
-        resolved = servers if tool == "vscode" else _resolve_vscode_vars(servers)
+        projected = {name: _target_config(cfg, tool) for name, cfg in servers.items()}
+        resolved = projected if tool == "vscode" else _resolve_vscode_vars(projected)
         try:
             count, skipped = WRITERS[tool](target_path, resolved, disabled_names=disabled_set)
         except ConfigParseError as exc:
@@ -1342,7 +1378,7 @@ def cmd_init(args: Init) -> None:
     config["source"] = source
     save_config(config)
     # Also create the master directory
-    Path(config["source"]).mkdir(parents=True, exist_ok=True)
+    Path(config["source"]).expanduser().mkdir(parents=True, exist_ok=True)
     print(f"Config created: {CONFIG_FILE}")
     print(f"Master directory: {config['source']}")
 
@@ -1351,9 +1387,9 @@ def cmd_pull(args: Pull) -> None:
     """Pull MCP server configs from all targets and merge into master."""
     config = load_config()
     # Back up the current master before overwriting.
-    master_path = Path(config["source"]) / MASTER_FILENAME
+    master_path = Path(config["source"]).expanduser() / MASTER_FILENAME
     if master_path.exists():
-        backup_path = Path(config["source"]) / MASTER_BACKUP_FILENAME
+        backup_path = Path(config["source"]).expanduser() / MASTER_BACKUP_FILENAME
         shutil.copy2(master_path, backup_path)
         logger.info("Backed up master to %s", backup_path)
     logger.info("Collecting MCP servers from targets...")

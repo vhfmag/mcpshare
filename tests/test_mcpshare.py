@@ -1108,14 +1108,14 @@ class TestDisabledKeyRemoval:
         github_block = content.split("[mcp_servers.github]")[1].split("[mcp_servers")[0]
         assert "enabled = false" not in github_block
 
-    def test_read_codex_tools_map_to_list(self, tmp_path):
-        """read_codex converts Codex tools map back to canonical list."""
+    def test_read_codex_preserves_tool_map(self, tmp_path):
+        """read_codex preserves the complete Codex tool map."""
         path = tmp_path / "config.toml"
         path.write_text(
             '[mcp_servers.test-mcp]\ncommand = "echo"\nargs = []\n\n[mcp_servers.test-mcp.tools]\n"*" = {}\n'
         )
         result = mcpshare.read_codex(path)
-        assert result["test-mcp"]["tools"] == ["*"]
+        assert result["test-mcp"]["tools"] == {"*": {}}
 
 
 # ---------------------------------------------------------------------------
