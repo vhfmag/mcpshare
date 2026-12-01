@@ -76,6 +76,8 @@ CLAUDE_LEGACY_FILENAME = "mcp_servers.json"
 # writer; this dict is purely cosmetic.
 DISABLE_DESCRIPTION = {
     "claude": "omitted from .claude.json",
+    "claude-desktop": "omitted from claude_desktop_config.json",
+    "cursor": "omitted from mcp.json",
     "copilot": "settings.json/disabledMcpServers",
     "codex": "enabled = false in TOML",
     "gemini": "settings.json/mcp.excluded",
@@ -132,6 +134,8 @@ CLAUDE_CONFIG_DIR = Path.home() / ".claude"
 # Default config locations for each tool (user-level)
 DEFAULT_CONFIG_PATHS = {
     "claude": Path.home() / ".claude.json",
+    "claude-desktop": Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
+    "cursor": Path.home() / ".cursor" / "mcp.json",
     "vscode": _vscode_config_dir() / "mcp.json",
     "copilot": Path.home() / ".copilot" / "mcp-config.json",
     "codex": Path.home() / ".codex" / "config.toml",
@@ -143,6 +147,8 @@ DEFAULT_CONFIG_PATHS = {
 # Output filenames when writing to target directories
 TARGET_FILENAMES = {
     "claude": ".claude.json",
+    "claude-desktop": "claude_desktop_config.json",
+    "cursor": "mcp.json",
     "vscode": "mcp.json",
     "copilot": "mcp-config.json",
     "codex": "config.toml",
@@ -570,6 +576,8 @@ def read_opencode(path: Path) -> dict[str, Any]:
 
 READERS = {
     "claude": read_claude,
+    "claude-desktop": read_claude,
+    "cursor": read_claude,
     "vscode": read_vscode,
     "copilot": read_copilot,
     "codex": read_codex,
@@ -919,8 +927,44 @@ def write_opencode(
     return len(oc_servers), []
 
 
+def write_cursor(
+    path: Path, servers: dict[str, Any], *, disabled_names: Iterable[str] = (), **_: Any
+) -> tuple[int, list[str]]:
+    """Write Cursor's global mcpServers, preserving unrelated settings."""
+    disabled = set(disabled_names)
+    existing = _load_json_object(path)
+    fields = {"command", "args", "env", "url", "headers"}
+    rendered = {
+        name: {key: value for key, value in cfg.items() if key in fields}
+        for name, cfg in servers.items()
+        if name not in disabled
+    }
+    existing["mcpServers"] = rendered
+    _atomic_write_json(path, existing)
+    return len(rendered), []
+
+
+def write_claude_desktop(
+    path: Path, servers: dict[str, Any], *, disabled_names: Iterable[str] = (), **_: Any
+) -> tuple[int, list[str]]:
+    """Write local stdio servers to Claude Desktop's mcpServers."""
+    disabled = set(disabled_names)
+    existing = _load_json_object(path)
+    fields = {"command", "args", "env"}
+    rendered = {
+        name: {key: value for key, value in cfg.items() if key in fields}
+        for name, cfg in servers.items()
+        if name not in disabled and "command" in cfg and "url" not in cfg
+    }
+    existing["mcpServers"] = rendered
+    _atomic_write_json(path, existing)
+    return len(rendered), []
+
+
 WRITERS = {
     "claude": write_claude,
+    "claude-desktop": write_claude_desktop,
+    "cursor": write_cursor,
     "vscode": write_vscode,
     "copilot": write_copilot,
     "codex": write_codex,
@@ -1043,6 +1087,8 @@ def _cleanup_legacy_claude(target_dir: str) -> None:
 # is preserved from the side that has it.
 _UNSUPPORTED_CANONICAL_KEYS: dict[str, frozenset[str]] = {
     "claude": frozenset({"tools", "default_tools_approval_mode", "env_vars", "bearer_token_env_var"}),
+    "claude-desktop": frozenset({"tools", "env_vars", "startup_timeout_sec", "cwd", "default_tools_approval_mode"}),
+    "cursor": frozenset({"tools", "env_vars", "startup_timeout_sec", "cwd", "default_tools_approval_mode"}),
     "antigravity": frozenset({"tools"}),
     "opencode": frozenset({"tools", "cwd"}),
 }
@@ -1054,7 +1100,14 @@ def _configs_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
     def normalize(cfg: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in cfg.items() if not (k in {"env", "args"} and v in ({}, []))}
 
-    return _resolve_vscode_vars(normalize(a)) == _resolve_vscode_vars(normalize(b))
+    def comparable(cfg: dict[str, Any]) -> dict[str, Any]:
+        result = _resolve_vscode_vars(normalize(cfg))
+        command = result.get("command")
+        if isinstance(command, str) and command.startswith("~/"):
+            result["command"] = str(Path(command).expanduser())
+        return result
+
+    return comparable(a) == comparable(b)
 
 
 def _target_config(cfg: dict[str, Any], tool: str) -> dict[str, Any]:
@@ -1081,6 +1134,8 @@ def _merge_equivalent_configs(a: dict[str, Any], b: dict[str, Any]) -> dict[str,
             merged[key] = a[key]
         else:
             merged[key] = b[key]
+    if isinstance(a.get("command"), str) and a["command"].startswith("~/"):
+        merged["command"] = a["command"]
     return merged
 
 
@@ -1269,9 +1324,13 @@ def distribute(config: dict[str, Any], master: dict[str, Any]) -> list[str]:
         disabled_set = disabled_for_tool(disabled_data, tool) & known_servers
 
         target_path = resolve_target_path(tool, tcfg["path"])
-        # VSCode handles ${env:VAR} natively; resolve for all other targets.
+        # Preserve native environment placeholders where supported.
         projected = {name: _target_config(cfg, tool) for name, cfg in servers.items()}
-        resolved = projected if tool == "vscode" else _resolve_vscode_vars(projected)
+        resolved = projected if tool in {"cursor", "vscode"} else _resolve_vscode_vars(projected)
+        for cfg in resolved.values():
+            command = cfg.get("command")
+            if isinstance(command, str) and command.startswith("~/"):
+                cfg["command"] = str(Path(command).expanduser())
         try:
             count, skipped = WRITERS[tool](target_path, resolved, disabled_names=disabled_set)
         except ConfigParseError as exc:

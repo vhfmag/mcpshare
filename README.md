@@ -122,8 +122,8 @@ codex:
 servers, mcpshare uses each IDE's **native** disable mechanism rather than
 omitting the entry (so the server stays visible and can be re-enabled in the
 tool's UI without round-tripping through `mcpshare enable`). Claude Code is
-the exception: it has no global disable list, so disabled servers are left
-out of its config.
+one exception: it has no global disable list, so disabled servers are left
+out of its config. Cursor and Claude Desktop also omit disabled servers.
 
 | IDE | Native disable mechanism | What `sync` writes |
 |-----|--------------------------|--------------------|
@@ -226,9 +226,13 @@ Pass `--non-interactive` (or run without a TTY) to fall back to last-write-wins
 
 ### Supported formats
 
+A shared stdio command starting with `~/` is expanded to an absolute path during sync.
+
 | Tool | File | Top-level key | Notes |
 |------|------|---------------|-------|
 | Claude Code | `~/.claude.json` | `mcpServers` | Shared with Claude's state; only `mcpServers` is replaced. Adds `"type"`. Disabled servers omitted |
+| Cursor CLI and editor | `~/.cursor/mcp.json` | `mcpServers` | Preserves non-MCP keys. Disabled servers omitted |
+| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` | `mcpServers` | Local stdio servers. Preserves non-MCP keys. Disabled servers omitted |
 | VSCode | `mcp.json` | `servers` | Preserves top-level `inputs` and other keys. Adds `"type": "stdio"\|"http"`. No native disable |
 | Copilot CLI | `mcp-config.json` | `mcpServers` | Preserves non-MCP keys. Adds `"type": "stdio"\|"http"`. Disable via `settings.json` |
 | Codex | `config.toml` | `[mcp_servers.*]` | TOML; preserves non-MCP sections. Native `enabled = false` |
